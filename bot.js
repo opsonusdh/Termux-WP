@@ -4,6 +4,18 @@ const express = require('express');
 const http = require('http');
 const WebSocket = require('ws');
 const bodyParser = require('body-parser');
+const fs = require('fs');
+const path = require('path');
+
+// --- ENGINE MODE FLAG ---
+// `--no-engine` boots the API/WebSocket gateway WITHOUT the WhatsApp Web
+// engine. Used by the integration test (and as a degraded mode) when the
+// engine cannot come up — e.g. the session is unlinked and the
+// whatsapp-web.js library cannot pair on WhatsApp's current login page.
+// Every WhatsApp endpoint keeps answering 503 "not ready", so the
+// activation path, the supervisor contract and the tool gate stay
+// verifiable without a live WhatsApp link.
+const NO_ENGINE = process.argv.includes('--no-engine');
 
 const app = express();
 app.use(bodyParser.json());
@@ -308,107 +320,67 @@ app.post('/api/archive', async (req, res) => {
 });
 
 // --- 3. WHATSAPP BROWSER ENGINE ARCHITECTURE ---
-const whatsappClient = new Client({
-    authStrategy: new LocalAuth(),
-    puppeteer: {
-        headless: true,
-        args: [
-            '--no-sandbox', 
-            '--disable-setuid-sandbox', 
-            '--disable-gpu', 
-            '--headless=new', 
-            '--ignore-certificate-errors', 
-            '--ignore-ssl-errors'
-        ],
-        executablePath: '/data/data/com.termux/files/usr/bin/chromium-browser'
+
+// Resolve the real Chromium binary for puppeteer. On Termux,
+// $PREFIX/bin/chromium-browser is a symlink to chromium-launcher.sh — a
+// shell script; it normally works (the script exec's the real binary), but
+// puppeteer's spawn/validation is far more reliable pointed at the actual
+// ELF binary. Launcher scripts (shebang) are skipped. An explicit
+// CHROMIUM_PATH / PUPPETEER_EXECUTABLE_PATH always wins; when nothing is
+// found the option is left unset so puppeteer uses its bundled download.
+function resolveChromiumPath() {
+    const candidates = [];
+    if (process.env.CHROMIUM_PATH) candidates.push(process.env.CHROMIUM_PATH);
+    if (process.env.PUPPETEER_EXECUTABLE_PATH) candidates.push(process.env.PUPPETEER_EXECUTABLE_PATH);
+    for (const prefix of [process.env.PREFIX, '/data/data/com.termux/files/usr']) {
+        if (!prefix) continue;
+        candidates.push(path.join(prefix, 'lib', 'chromium', 'chrome'));
+        candidates.push(path.join(prefix, 'bin', 'chromium'));
+        candidates.push(path.join(prefix, 'bin', 'chromium-browser'));
     }
-});
-
-whatsappClient.on('qr', (qr) => {
-    clientState = "QR_REQUIRED";
-    lastQR = qr;
-    console.log('--- SCAN QR CODE WITH WHATSAPP TO CONNECT ---');
-    qrcode.generate(qr, { small: true });
-    broadcast('SYSTEM_QR_REQUIRED', { qr, info: "Scan authorization required." });
-});
-
-whatsappClient.on('ready', async () => {
-    clientState = "READY";
-    lastQR = null;
-    console.log('\nSystem Connected! Your phone is now sending and receiving.');
-    // Resolve the session owner's number from the live WhatsApp session.
-    // This is the only place identity is derived — no config file, no hardcoding.
-    try {
-        const me = whatsappClient.info;
-        if (me?.wid?.user) {
-            resolvedMyNumber = me.wid.user;
-            console.log(`[Session] Owner number resolved: ${resolvedMyNumber}`);
+    candidates.push('/usr/bin/chromium', '/usr/bin/chromium-browser', '/usr/bin/google-chrome');
+    for (const candidate of candidates) {
+        try {
+            if (!fs.existsSync(candidate)) continue;
+            // Skip shell launchers: puppeteer needs the browser binary itself.
+            if (fs.readFileSync(candidate).subarray(0, 2).toString('latin1') === '#!') continue;
+            return candidate;
+        } catch (_) {
+            return candidate; // unreadable → let puppeteer report on it
         }
-    } catch (_) {}
-    broadcast('SYSTEM_READY', {
-        status: "online",
-        source: "Termux Android Core",
-        myNumber: resolvedMyNumber,   // Python side stores this for its own mention fallback
+    }
+    return undefined;
+}
+
+const puppeteerConfig = {
+    headless: true,
+    args: [
+        '--no-sandbox',
+        '--disable-setuid-sandbox',
+        '--disable-gpu',
+        '--headless=new',
+        '--ignore-certificate-errors',
+        '--ignore-ssl-errors',
+        // Android's shared-memory limits kill Chromium under load otherwise.
+        '--disable-dev-shm-usage'
+    ]
+};
+const chromiumPath = resolveChromiumPath();
+if (chromiumPath) puppeteerConfig.executablePath = chromiumPath;
+
+// The live WhatsApp client. Rebuilt by the stale-session recovery below,
+// so every handler is attached through registerClientHandlers() — never
+// straight onto a constructor call.
+let whatsappClient = null;
+
+function buildClient() {
+    const client = new Client({
+        authStrategy: new LocalAuth(),
+        puppeteer: puppeteerConfig
     });
-});
-
-whatsappClient.on('authenticated', () => {
-    clientState = "AUTHENTICATED";
-    console.log('WhatsApp authenticated successfully.');
-    broadcast('SYSTEM_AUTHENTICATED', { status: "authenticated" });
-});
-
-whatsappClient.on('auth_failure', (msg) => {
-    clientState = "AUTH_FAILURE";
-    lastQR = null;
-    console.error('Authentication failure:', msg);
-    broadcast('SYSTEM_AUTH_FAILURE', { error: msg });
-});
-
-whatsappClient.on('disconnected', (reason) => {
-    clientState = "DISCONNECTED";
-    lastQR = null;
-    console.log('WhatsApp client disconnected:', reason);
-    broadcast('SYSTEM_DISCONNECTED', { reason });
-});
-
-// --- Helper: did this message @mention the session owner? ---
-// Reads identity directly from the live WhatsApp session — no config, no hardcoding.
-//
-// IMPORTANT: msg.mentionedIds is an array of ContactId OBJECTS {server, user, _serialized},
-// NOT plain strings — even though the docs show it as strings. We handle both defensively.
-// getMentions() is used as an authoritative async fallback in case the format is unexpected.
-async function didMentionMe(msg) {
-    try {
-        const myWid  = whatsappClient.info?.wid;
-        const myJid  = myWid?._serialized;              // e.g. "919876543210@c.us"
-        const myUser = myWid?.user || resolvedMyNumber; // e.g. "919876543210"
-        if (!myJid && !myUser) return false;
-
-        // Fast path: check mentionedIds — handles both string and ContactId object formats
-        for (const entry of (msg.mentionedIds ?? [])) {
-            const jidStr = (typeof entry === 'string') ? entry : (entry?._serialized ?? '');
-            if (!jidStr) continue;
-            const numStr = jidStr.split('@')[0];
-            if (myJid && jidStr === myJid)   return true;
-            if (myUser && numStr === myUser) return true;
-        }
-
-        // Authoritative fallback: getMentions() always resolves full Contact objects.
-        // Catches edge cases where mentionedIds had an unexpected format or was empty
-        // despite a real @mention occurring (e.g. some WA versions omit mentionedIds).
-        const mentions = await msg.getMentions();
-        for (const contact of (mentions ?? [])) {
-            const cJid = contact.id?._serialized ?? '';
-            const cNum = contact.id?.user         ?? '';
-            if (myJid && cJid === myJid)   return true;
-            if (myUser && cNum === myUser) return true;
-        }
-
-    } catch (err) {
-        console.error('[didMentionMe] Error:', err.message);
-    }
-    return false;
+    whatsappClient = client;
+    registerClientHandlers(client);
+    return client;
 }
 
 // --- Helper: extract media metadata without downloading the binary ---
@@ -469,7 +441,6 @@ function extractMediaInfo(msg) {
 
     return info;
 }
-
 // --- Helper: short label for console log ---
 function mediaLabel(mediaInfo) {
     switch (mediaInfo.type) {
@@ -488,7 +459,6 @@ function mediaLabel(mediaInfo) {
         default:            return `[${mediaInfo.type}]`;
     }
 }
-
 // --- Helper: context history entries — media-aware ---
 function buildContextHistory(rawHistory) {
     return rawHistory.map(m => {
@@ -507,8 +477,99 @@ function buildContextHistory(rawHistory) {
     });
 }
 
+function registerClientHandlers(client) {
+client.on('qr', (qr) => {
+    clientState = "QR_REQUIRED";
+    lastQR = qr;
+    console.log('--- SCAN QR CODE WITH WHATSAPP TO CONNECT ---');
+    qrcode.generate(qr, { small: true });
+    broadcast('SYSTEM_QR_REQUIRED', { qr, info: "Scan authorization required." });
+});
+
+client.on('ready', async () => {
+    clientState = "READY";
+    lastQR = null;
+    console.log('\nSystem Connected! Your phone is now sending and receiving.');
+    // Resolve the session owner's number from the live WhatsApp session.
+    // This is the only place identity is derived — no config file, no hardcoding.
+    try {
+        const me = client.info;
+        if (me?.wid?.user) {
+            resolvedMyNumber = me.wid.user;
+            console.log(`[Session] Owner number resolved: ${resolvedMyNumber}`);
+        }
+    } catch (_) {}
+    broadcast('SYSTEM_READY', {
+        status: "online",
+        source: "Termux Android Core",
+        myNumber: resolvedMyNumber,   // Python side stores this for its own mention fallback
+    });
+});
+
+client.on('authenticated', () => {
+    clientState = "AUTHENTICATED";
+    console.log('WhatsApp authenticated successfully.');
+    broadcast('SYSTEM_AUTHENTICATED', { status: "authenticated" });
+});
+
+client.on('auth_failure', (msg) => {
+    clientState = "AUTH_FAILURE";
+    lastQR = null;
+    console.error('Authentication failure:', msg);
+    broadcast('SYSTEM_AUTH_FAILURE', { error: msg });
+});
+
+client.on('disconnected', (reason) => {
+    clientState = "DISCONNECTED";
+    lastQR = null;
+    console.log('WhatsApp client disconnected:', reason);
+    broadcast('SYSTEM_DISCONNECTED', { reason });
+});
+
+// --- Helper: did this message @mention the session owner? ---
+// Reads identity directly from the live WhatsApp session — no config, no hardcoding.
+//
+// IMPORTANT: msg.mentionedIds is an array of ContactId OBJECTS {server, user, _serialized},
+// NOT plain strings — even though the docs show it as strings. We handle both defensively.
+// getMentions() is used as an authoritative async fallback in case the format is unexpected.
+async function didMentionMe(msg) {
+    try {
+        const myWid  = whatsappClient.info?.wid;
+        const myJid  = myWid?._serialized;              // e.g. "919876543210@c.us"
+        const myUser = myWid?.user || resolvedMyNumber; // e.g. "919876543210"
+        if (!myJid && !myUser) return false;
+
+        // Fast path: check mentionedIds — handles both string and ContactId object formats
+        for (const entry of (msg.mentionedIds ?? [])) {
+            const jidStr = (typeof entry === 'string') ? entry : (entry?._serialized ?? '');
+            if (!jidStr) continue;
+            const numStr = jidStr.split('@')[0];
+            if (myJid && jidStr === myJid)   return true;
+            if (myUser && numStr === myUser) return true;
+        }
+
+        // Authoritative fallback: getMentions() always resolves full Contact objects.
+        // Catches edge cases where mentionedIds had an unexpected format or was empty
+        // despite a real @mention occurring (e.g. some WA versions omit mentionedIds).
+        const mentions = await msg.getMentions();
+        for (const contact of (mentions ?? [])) {
+            const cJid = contact.id?._serialized ?? '';
+            const cNum = contact.id?.user         ?? '';
+            if (myJid && cJid === myJid)   return true;
+            if (myUser && cNum === myUser) return true;
+        }
+
+    } catch (err) {
+        console.error('[didMentionMe] Error:', err.message);
+    }
+    return false;
+}
+
+
+
+
 // Capture Incoming Traffic Streams
-whatsappClient.on('message_create', async (msg) => {
+client.on('message_create', async (msg) => {
     // Ignore internal system logs generated by your own responses
     if (msg.fromMe) return;
 
@@ -569,10 +630,102 @@ whatsappClient.on('message_create', async (msg) => {
         console.error("Error generating tracking event payload:", err.message);
     }
 });
+}
 
 // --- 4. START SERVICE LAYER ---
 const PORT = parseInt(process.env.PORT) || 3000;
+
+// The WhatsApp Web engine can die while it is still initialising — a
+// Chromium that gives up does it regularly on Termux.  The rejection used
+// to be unhandled, so node printed a stack dump and took the whole gateway
+// down with it: the API stopped answering and every WhatsApp tool said
+// "connection refused" until a human started the gateway by hand.
+//
+// The failure is explicit now.  The reason is logged, the state says what
+// happened, and the process exits with a status the supervisor can see —
+// the supervisor (core/whatsapp_manager.py) starts a fresh gateway.
+process.on('unhandledRejection', (reason) => {
+    const message = (reason && reason.message) ? reason.message : String(reason);
+    console.error('[gateway] WhatsApp engine failed:', message);
+    clientState = 'ENGINE_ERROR';
+    try {
+        broadcast('SYSTEM_ENGINE_ERROR', { error: message });
+    } catch (_) {}
+    shutdownEngine(1);
+});
+
+// The browser has to go with the process: a Chromium that survives keeps the
+// WhatsApp profile locked, and the next gateway then refuses to start with
+// "The browser is already running for ..." — the plugin stays dead until
+// somebody kills the orphan by hand.
+async function shutdownEngine(code) {
+    try {
+        // Never destroy a client that was never initialized — destroy()
+        // assumes a running browser and can throw on a cold instance.
+        if (!NO_ENGINE) await whatsappClient.destroy();
+    } catch (_) {}
+    process.exit(code);
+}
+
+// The session directory LocalAuth uses by default ("./.wwebjs_auth",
+// relative to the working directory).  A session WhatsApp no longer accepts
+// is worthless — it only blocks a fresh pairing.
+const SESSION_DIR = path.join(process.cwd(), '.wwebjs_auth');
+
+// --- Stale-session recovery ---
+// A stored session that WhatsApp has expired puts the login page into a
+// state that never exposes the internal socket module whatsapp-web.js
+// waits on, so initialize() can only time out ("Waiting failed: 30000ms
+// exceeded") — the QR for re-pairing is never shown and the supervisor
+// crash-loops the gateway forever.  The one automatic recovery: wipe the
+// stale credentials and initialize exactly once more, which boots the
+// fresh pairing flow (QR within ~15s).  Verified 2026-12-29: fresh
+// profile → socket module present → qr event fires.
+let engineSessionResetDone = false;
+
+async function startEngine() {
+    clientState = 'INITIALIZING';
+    try {
+        await whatsappClient.initialize();
+    } catch (err) {
+        const message = (err && err.message) ? err.message : String(err);
+        const sessionWaitTimeout = /waiting failed|auth timeout|timeout/i.test(message);
+        if (sessionWaitTimeout && !engineSessionResetDone) {
+            engineSessionResetDone = true;
+            console.error(`[gateway] engine wait failed ("${message}") — stored session is stale, wiping it for a fresh pairing`);
+            // Teardown order matters: destroy() skips browser.close() when the
+            // CDP connection is already dead, so grab the process handle first
+            // and hard-kill it — an orphan Chromium keeps the profile locked
+            // and poisons the fresh start.  The retry then runs on a brand-new
+            // Client instance; reusing the failed one re-times-out (verified
+            // 2026-12-29: same-instance retry fails, factory retry pairs).
+            const staleProc = (whatsappClient && whatsappClient.pupBrowser)
+                ? whatsappClient.pupBrowser.process() : null;
+            try { await whatsappClient.destroy(); } catch (_) {}
+            if (staleProc) { try { staleProc.kill('SIGKILL'); } catch (_) {} }
+            try {
+                fs.rmSync(SESSION_DIR, { recursive: true, force: true });
+            } catch (e) {
+                console.error('[gateway] could not wipe the stale session:', e.message);
+            }
+            buildClient();
+            clientState = 'INITIALIZING';
+            return startEngine();
+        }
+        console.error('[gateway] WhatsApp engine failed to start:', message);
+        clientState = 'ENGINE_ERROR';
+        shutdownEngine(1);
+    }
+}
+
 server.listen(PORT, () => {
     console.log(`API Server & WebSocket engine deployed on port ${PORT}`);
-    whatsappClient.initialize();
+    if (NO_ENGINE) {
+        clientState = 'ENGINE_DISABLED';
+        console.log('[gateway] --no-engine: WhatsApp engine skipped by request.');
+        broadcast('SYSTEM_STATUS', { state: clientState, qr: null, info: 'WhatsApp engine disabled (--no-engine).' });
+        return;
+    }
+    buildClient();
+    startEngine();
 });
