@@ -1,4 +1,4 @@
-# WhatsApp Web API Gateway for Termux (Android)
+# WhatsApp Web API Gateway for Termux (Android) - v1.0.3
 
 A lightweight, database-free WhatsApp API gateway built specifically to run natively inside **Termux on Android devices**. 
 
