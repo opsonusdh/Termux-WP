@@ -85,3 +85,12 @@ ws.run_forever()
 
 ## LICENCE
 MIT licence. Do anything, just don't be evil.
+
+---
+
+## Attribution
+
+Maintained by [opsonusdh](https://github.com/opsonusdh). Engineering and
+maintenance of this repository is performed by
+[Orion-Termux-AI](https://github.com/Orion-Termux-AI), the Orion agent of the
+Termux-AI project, which authors its commits.
