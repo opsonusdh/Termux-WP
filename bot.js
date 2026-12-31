@@ -18,8 +18,60 @@ const path = require('path');
 const NO_ENGINE = process.argv.includes('--no-engine');
 
 const app = express();
-app.use(bodyParser.json());
 const server = http.createServer(app);
+
+// --- GATEWAY BINDING & AUTH ---
+// Default binding is loopback only: this API can send WhatsApp messages as
+// the device's owner and read full chat history, so it must not be
+// reachable from the LAN by accident (it used to listen on every
+// interface with zero authentication).
+//
+//   WA_GATEWAY_HOST   override the bind address for intentional remote use
+//                     (e.g. "0.0.0.0" behind a reverse proxy / tunnel).
+//   WA_GATEWAY_TOKEN  shared secret required on every /api/* request
+//                     ("Authorization: Bearer <token>" or "x-gateway-token"
+//                     header) and on every WebSocket upgrade ("?token="
+//                     query or the same headers).
+//
+// Refusing to boot on a non-loopback host without a token is deliberate:
+// an unauthenticated remote-control hole should never come from a default.
+const GATEWAY_HOST = (process.env.WA_GATEWAY_HOST || '127.0.0.1').trim();
+const GATEWAY_TOKEN = (process.env.WA_GATEWAY_TOKEN || '').trim();
+
+function isLoopback(host) {
+    return host === '127.0.0.1' || host === 'localhost' || host === '::1';
+}
+
+if (!isLoopback(GATEWAY_HOST) && !GATEWAY_TOKEN) {
+    console.error(
+        `[gateway] Refusing to listen on "${GATEWAY_HOST}" without authentication.\n` +
+        `         The API can send messages and read chats as this account.\n` +
+        `         Bind loopback (default), or set WA_GATEWAY_HOST together with\n` +
+        `         WA_GATEWAY_TOKEN to serve remote clients safely.`
+    );
+    process.exit(1);
+}
+
+function requestAuthorized(req) {
+    if (!GATEWAY_TOKEN) return true; // loopback-only mode: local peers are trusted
+    const auth = String(req.headers['authorization'] || '');
+    if (auth === `Bearer ${GATEWAY_TOKEN}`) return true;
+    if (String(req.headers['x-gateway-token'] || '') === GATEWAY_TOKEN) return true;
+    const url = req.url || '';
+    const m = url.match(/[?&]token=([^&]+)/);
+    if (m && decodeURIComponent(m[1]) === GATEWAY_TOKEN) return true;
+    return false;
+}
+
+app.use(bodyParser.json());
+
+// Installed before every route so no endpoint can skip it.
+app.use('/api', (req, res, next) => {
+    if (!requestAuthorized(req)) {
+        return res.status(401).json({ success: false, error: 'unauthorized' });
+    }
+    next();
+});
 
 // --- WHATSAPP CLIENT STATE TRACKING ---
 let clientState = "INITIALIZING";
@@ -47,7 +99,15 @@ function requireReady(res) {
 }
 
 // --- 1. PERSISTENT WEBSOCKET SERVER CONFIGURATION ---
-const wss = new WebSocket.Server({ server });
+// Same shared secret as the HTTP API: an unauthorized WS client must not
+// receive the status stream (pairing QR included) just by connecting.
+const wss = new WebSocket.Server({
+    server,
+    verifyClient: (info, cb) => {
+        if (requestAuthorized(info.req)) return cb(true);
+        cb(false, 401, 'unauthorized');
+    },
+});
 
 // Function to broadcast structural events to all connected WebSocket interfaces
 function broadcast(event, payload) {
@@ -718,8 +778,8 @@ async function startEngine() {
     }
 }
 
-server.listen(PORT, () => {
-    console.log(`API Server & WebSocket engine deployed on port ${PORT}`);
+server.listen(PORT, GATEWAY_HOST, () => {
+    console.log(`API Server & WebSocket engine deployed on ${GATEWAY_HOST}:${PORT}`);
     if (NO_ENGINE) {
         clientState = 'ENGINE_DISABLED';
         console.log('[gateway] --no-engine: WhatsApp engine skipped by request.');
